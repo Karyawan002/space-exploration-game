@@ -22,6 +22,16 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// Void Lantern hands itself in here: one static page, no network, four real screenshots.
+// Fail loudly before copying anything if the game page is missing, so a broken entry
+// never reaches the judge as an empty dossier.
+const lanternPage = join(here, 'game', 'index.html');
+if (!existsSync(lanternPage)) {
+  console.error('Void Lantern: game/index.html is missing, nothing to hand in.');
+  process.exit(1);
+}
+console.log('Void Lantern: packing the sector, its screenshots and the discovery log.');
+
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
@@ -49,6 +59,9 @@ try {
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+if (process.exitCode !== 1) {
+  console.log('Void Lantern: dossier written, the lantern is lit and ready to judge.');
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
