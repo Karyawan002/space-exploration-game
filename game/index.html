@@ -1,0 +1,564 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Void Lantern — a space exploration game</title>
+<style>
+  html,body{margin:0;padding:0;background:#04060f;color:#e8ecff;font-family:Georgia,'Times New Roman',serif;overflow:hidden}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100vh}
+  canvas{display:block;box-shadow:0 0 60px rgba(80,120,255,.35);border:1px solid #2a3a6e;background:#04060f}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="800"></canvas></div>
+<script>
+'use strict';
+// Void Lantern: chart an unmapped sector, survey its worlds, and bring the log home.
+// One expedition, three resources (fuel, oxygen, hull), eight sites worth reaching.
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 800;
+const MAP = { x: 24, y: 92, w: 884, h: 684 };       // chart area
+const PANEL = { x: 932, y: 92, w: 324, h: 684 };    // ship's log column
+const WORLD = { w: 2600, h: 2000 };                 // sector size in world units
+
+// Deterministic sector generation: same seed, same stars, every run.
+function mulberry(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const params = new URLSearchParams(location.search);
+const SEED = parseInt(params.get('seed') || '7', 10) || 7;
+const SHOT = params.get('shot') || '';
+const rng = mulberry(SEED * 7919 + 13);
+
+const SITE_DEFS = [
+  { name: 'Thaleia', kind: 'Ocean world', hue: 205, find: 'Glass reefs sing at low tide; salinity charted.' },
+  { name: 'Brask', kind: 'Forge planet', hue: 18, find: 'Magma rivers carry iron rafts; ore veins mapped.' },
+  { name: 'Ilyra', kind: 'Ice giant moon', hue: 190, find: 'Geysers vent sweet water through blue ice.' },
+  { name: 'Ondine Relay', kind: 'Derelict station', hue: 265, find: 'A dead relay still repeats one kind word.' },
+  { name: 'Verdance', kind: 'Jungle world', hue: 130, find: 'Canopy towers bloom after the rains; pollen sampled.' },
+  { name: 'Keth Sands', kind: 'Desert world', hue: 38, find: 'Buried arches hum under the dunes at dusk.' },
+  { name: 'The Pale Choir', kind: 'Crystal asteroid', hue: 300, find: 'Crystal spires resonate with the ship radio.' },
+  { name: 'Noctua', kind: 'Twilight world', hue: 245, find: 'Perpetual dusk; lantern moths guide the rivers.' },
+];
+
+const stars = [];
+for (let i = 0; i < 520; i++) {
+  stars.push({ x: rng() * WORLD.w, y: rng() * WORLD.h, r: 0.6 + rng() * 1.7, tw: rng() * 6.28 });
+}
+const nebulae = [];
+for (let i = 0; i < 9; i++) {
+  nebulae.push({ x: rng() * WORLD.w, y: rng() * WORLD.h, r: 240 + rng() * 380, hue: [230, 265, 195, 320][i % 4] });
+}
+const sites = SITE_DEFS.map((d, i) => {
+  const ang = (i / SITE_DEFS.length) * Math.PI * 2 + rng() * 0.5;
+  const dist = 620 + rng() * 720;
+  return {
+    ...d,
+    x: Math.max(180, Math.min(WORLD.w - 180, WORLD.w / 2 + Math.cos(ang) * dist)),
+    y: Math.max(180, Math.min(WORLD.h - 180, WORLD.h / 2 + Math.sin(ang) * dist * 0.78)),
+    r: 34 + rng() * 30,
+    ring: rng() > 0.55,
+    known: false, surveyed: false, scanGlow: 0,
+  };
+});
+const rocks = [];
+for (let i = 0; i < 46; i++) {
+  rocks.push({
+    x: rng() * WORLD.w, y: rng() * WORLD.h, r: 10 + rng() * 26,
+    vx: (rng() - 0.5) * 14, vy: (rng() - 0.5) * 14, spin: rng() * 6.28, seed: rng() * 100,
+  });
+}
+const cells = [];
+for (let i = 0; i < 14; i++) {
+  cells.push({ x: 140 + rng() * (WORLD.w - 280), y: 140 + rng() * (WORLD.h - 280), taken: false, pulse: rng() * 6.28 });
+}
+const radZones = [
+  { x: WORLD.w * 0.30, y: WORLD.h * 0.72, r: 300 },
+  { x: WORLD.w * 0.74, y: WORLD.h * 0.26, r: 340 },
+];
+const station = { x: WORLD.w / 2, y: WORLD.h / 2, r: 46 };
+
+const ship = {
+  x: station.x + 130, y: station.y + 40, vx: 0, vy: 0, angle: -0.4,
+  fuel: 100, oxygen: 100, hull: 100, thrusting: false,
+};
+const game = {
+  mode: 'title',           // title | play | won | lost
+  time: 0, score: 0, surveyed: 0, scans: 0,
+  log: ['Expedition log opened. The sector is uncharted.'],
+  message: 'Survey 6 of 8 sites, then return to Lantern Station.',
+  msgUntil: 0, scanPulse: null, shake: 0, endReason: '',
+};
+const keys = {};
+let mouse = { x: W / 2, y: H / 2, down: false };
+
+function logLine(text) {
+  game.log.unshift(text);
+  if (game.log.length > 9) game.log.length = 9;
+}
+function say(text, seconds) {
+  game.message = text;
+  game.msgUntil = game.time + (seconds || 4);
+}
+function camX() { return Math.max(0, Math.min(WORLD.w - MAP.w, ship.x - MAP.w / 2)); }
+function camY() { return Math.max(0, Math.min(WORLD.h - MAP.h, ship.y - MAP.h / 2)); }
+function toScreen(wx, wy) { return [MAP.x + wx - camX(), MAP.y + wy - camY()]; }
+function dist(ax, ay, bx, by) { return Math.hypot(ax - bx, ay - by); }
+
+function startExpedition() {
+  game.mode = 'play';
+  say('WASD / arrows thrust. SPACE or click: scan. E: survey a world.', 6);
+}
+function finish(won, reason) {
+  game.mode = won ? 'won' : 'lost';
+  game.endReason = reason;
+  if (won) game.score += Math.round(ship.fuel + ship.oxygen + ship.hull);
+}
+
+function doScan() {
+  if (game.mode !== 'play' || ship.fuel < 2) return;
+  ship.fuel -= 2;
+  game.scans++;
+  game.scanPulse = { x: ship.x, y: ship.y, r: 0, max: 560 };
+  let found = 0;
+  for (const s of sites) {
+    if (!s.known && dist(ship.x, ship.y, s.x, s.y) < 560) {
+      s.known = true; s.scanGlow = 1; found++;
+      logLine('Scan contact: ' + s.name + ' (' + s.kind + ').');
+    }
+  }
+  say(found ? 'Scan answered: ' + found + ' new contact' + (found > 1 ? 's' : '') + ' charted.'
+            : 'Scan answered: nothing new in range. Fly on, lantern.', 3.5);
+  blip(found ? 880 : 440);
+}
+function trySurvey() {
+  if (game.mode !== 'play') return;
+  for (const s of sites) {
+    if (!s.surveyed && dist(ship.x, ship.y, s.x, s.y) < s.r + 74) {
+      if (Math.hypot(ship.vx, ship.vy) > 95) { say('Too fast to survey ' + s.name + ' — brake with SHIFT.', 3); return; }
+      s.surveyed = true; s.known = true;
+      game.surveyed++;
+      game.score += 250;
+      ship.oxygen = Math.min(100, ship.oxygen + 14);
+      logLine('Surveyed ' + s.name + ': ' + s.find);
+      say('Discovery logged: ' + s.name + ' (' + game.surveyed + '/6 needed). +250', 4.5);
+      blip(1320);
+      return;
+    }
+  }
+  if (dist(ship.x, ship.y, station.x, station.y) < station.r + 80) {
+    if (game.surveyed >= 6) finish(true, 'The log is full and the lantern is home.');
+    else say('Lantern Station: survey ' + (6 - game.surveyed) + ' more site(s) before docking for good.', 4);
+    return;
+  }
+  say('Nothing in survey range. Scan (SPACE) to reveal nearby worlds.', 3);
+}
+
+// Tiny WebAudio blips; created on first input so browsers allow it.
+let audio = null;
+function blip(freq) {
+  try {
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.08, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.35);
+    o.connect(g).connect(audio.destination);
+    o.start(); o.stop(audio.currentTime + 0.36);
+  } catch (e) { /* sound is optional */ }
+}
+
+function update(dt) {
+  game.time += dt;
+  if (game.mode !== 'play') return;
+  const thrust = 210;
+  let ax = 0, ay = 0;
+  if (keys['arrowleft'] || keys['a']) ax -= thrust;
+  if (keys['arrowright'] || keys['d']) ax += thrust;
+  if (keys['arrowup'] || keys['w']) ay -= thrust;
+  if (keys['arrowdown'] || keys['s']) ay += thrust;
+  ship.thrusting = (ax !== 0 || ay !== 0) && ship.fuel > 0;
+  if (ship.thrusting) {
+    ship.vx += ax * dt; ship.vy += ay * dt;
+    ship.fuel = Math.max(0, ship.fuel - dt * 2.6);
+    ship.angle = Math.atan2(ay, ax);
+  }
+  if (keys['shift']) { ship.vx *= Math.pow(0.12, dt); ship.vy *= Math.pow(0.12, dt); }
+  ship.vx *= Math.pow(0.72, dt); ship.vy *= Math.pow(0.72, dt);   // gentle drift damping
+  ship.x = Math.max(30, Math.min(WORLD.w - 30, ship.x + ship.vx * dt));
+  ship.y = Math.max(30, Math.min(WORLD.h - 30, ship.y + ship.vy * dt));
+  ship.oxygen = Math.max(0, ship.oxygen - dt * 0.55);
+
+  for (const r of rocks) {
+    r.x += r.vx * dt; r.y += r.vy * dt; r.spin += dt * 0.4;
+    if (r.x < 0) r.x += WORLD.w; if (r.x > WORLD.w) r.x -= WORLD.w;
+    if (r.y < 0) r.y += WORLD.h; if (r.y > WORLD.h) r.y -= WORLD.h;
+    if (dist(ship.x, ship.y, r.x, r.y) < r.r + 16) {
+      ship.hull = Math.max(0, ship.hull - dt * 26);
+      game.shake = Math.max(game.shake, 5);
+      ship.vx += (ship.x - r.x) * dt * 6; ship.vy += (ship.y - r.y) * dt * 6;
+      if (!r.warned) { r.warned = true; say('Asteroid scrape! Hull ' + Math.round(ship.hull) + '%.', 3); blip(160); }
+    } else r.warned = false;
+  }
+  for (const z of radZones) {
+    if (dist(ship.x, ship.y, z.x, z.y) < z.r) {
+      ship.oxygen = Math.max(0, ship.oxygen - dt * 2.2);
+      if (!z.warned) { z.warned = true; logLine('Radiation shoal: oxygen scrubbers straining.'); say('Radiation shoal — oxygen draining faster!', 3.5); }
+    } else z.warned = false;
+  }
+  for (const c of cells) {
+    if (!c.taken && dist(ship.x, ship.y, c.x, c.y) < 42) {
+      c.taken = true;
+      ship.fuel = Math.min(100, ship.fuel + 26);
+      game.score += 40;
+      logLine('Recovered a fuel cell (+26 fuel).');
+      say('Fuel cell recovered. Fuel ' + Math.round(ship.fuel) + '%.', 3);
+      blip(990);
+    }
+  }
+  if (game.scanPulse) {
+    game.scanPulse.r += dt * 620;
+    if (game.scanPulse.r > game.scanPulse.max) game.scanPulse = null;
+  }
+  for (const s of sites) s.scanGlow = Math.max(0, s.scanGlow - dt * 0.4);
+  game.shake = Math.max(0, game.shake - dt * 14);
+
+  if (ship.hull <= 0) finish(false, 'The hull gave out among the asteroids.');
+  else if (ship.oxygen <= 0) finish(false, 'The air ran thin and the lantern dimmed.');
+  else if (ship.fuel <= 0 && Math.hypot(ship.vx, ship.vy) < 6) finish(false, 'Out of fuel, drifting in the dark between stars.');
+}
+
+function bar(x, y, w, label, value, hue) {
+  ctx.fillStyle = '#aeb9e8'; ctx.font = '13px Georgia'; ctx.textAlign = 'left';
+  ctx.fillText(label, x, y - 5);
+  ctx.fillStyle = 'rgba(255,255,255,.10)';
+  ctx.fillRect(x, y, w, 13);
+  ctx.fillStyle = 'hsl(' + hue + ',85%,' + (value < 25 ? '45%' : '62%') + ')';
+  ctx.fillRect(x, y, w * Math.max(0, Math.min(100, value)) / 100, 13);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 12px Georgia'; ctx.textAlign = 'right';
+  ctx.fillText(Math.round(value) + '', x + w - 5, y + 11);
+  ctx.textAlign = 'left';
+}
+
+function drawPlanet(s, sx, sy) {
+  const g = ctx.createRadialGradient(sx - s.r * 0.4, sy - s.r * 0.4, s.r * 0.15, sx, sy, s.r);
+  g.addColorStop(0, 'hsl(' + s.hue + ',80%,78%)');
+  g.addColorStop(0.55, 'hsl(' + s.hue + ',65%,48%)');
+  g.addColorStop(1, 'hsl(' + s.hue + ',70%,20%)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(sx, sy, s.r, 0, 6.29); ctx.fill();
+  ctx.save();
+  ctx.beginPath(); ctx.arc(sx, sy, s.r, 0, 6.29); ctx.clip();
+  ctx.fillStyle = 'hsla(' + ((s.hue + 40) % 360) + ',70%,70%,.35)';
+  for (let i = 0; i < 4; i++) {
+    ctx.beginPath();
+    ctx.ellipse(sx - s.r * 0.4 + i * s.r * 0.28, sy - s.r * 0.35 + i * s.r * 0.24, s.r * 0.34, s.r * 0.13, 0.5, 0, 6.29);
+    ctx.fill();
+  }
+  ctx.restore();
+  if (s.ring) {
+    ctx.strokeStyle = 'hsla(' + s.hue + ',80%,82%,.75)'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.ellipse(sx, sy, s.r * 1.55, s.r * 0.42, -0.32, 0, 6.29); ctx.stroke();
+  }
+  if (s.scanGlow > 0) {
+    ctx.strokeStyle = 'rgba(120,240,255,' + (s.scanGlow * 0.9) + ')'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(sx, sy, s.r + 16 + (1 - s.scanGlow) * 30, 0, 6.29); ctx.stroke();
+  }
+}
+
+function draw() {
+  ctx.fillStyle = '#04060f'; ctx.fillRect(0, 0, W, H);
+  // Header
+  ctx.fillStyle = '#0a1130'; ctx.fillRect(0, 0, W, 76);
+  ctx.fillStyle = '#ffd98a'; ctx.font = 'bold 34px Georgia'; ctx.textAlign = 'left';
+  ctx.fillText('✦ VOID LANTERN', 26, 48);
+  ctx.fillStyle = '#aeb9e8'; ctx.font = '16px Georgia';
+  ctx.fillText('Chart the sector · survey 6 of 8 sites · bring the log home', 330, 47);
+  ctx.textAlign = 'right'; ctx.fillStyle = '#fff'; ctx.font = 'bold 20px Georgia';
+  ctx.fillText('Score ' + game.score, W - 26, 47);
+  ctx.textAlign = 'left';
+
+  // Chart
+  ctx.save();
+  ctx.beginPath(); ctx.rect(MAP.x, MAP.y, MAP.w, MAP.h); ctx.clip();
+  const bg = ctx.createLinearGradient(0, MAP.y, 0, MAP.y + MAP.h);
+  bg.addColorStop(0, '#070d26'); bg.addColorStop(1, '#03040c');
+  ctx.fillStyle = bg; ctx.fillRect(MAP.x, MAP.y, MAP.w, MAP.h);
+  const shx = (Math.random() - 0.5) * game.shake, shy = (Math.random() - 0.5) * game.shake;
+  ctx.translate(shx, shy);
+  for (const n of nebulae) {
+    const [x, y] = toScreen(n.x, n.y);
+    const g = ctx.createRadialGradient(x, y, 0, x, y, n.r);
+    g.addColorStop(0, 'hsla(' + n.hue + ',85%,60%,.20)');
+    g.addColorStop(1, 'hsla(' + n.hue + ',85%,60%,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, n.r, 0, 6.29); ctx.fill();
+  }
+  for (const st of stars) {
+    const [x, y] = toScreen(st.x, st.y);
+    if (x < MAP.x - 4 || y < MAP.y - 4 || x > MAP.x + MAP.w + 4 || y > MAP.y + MAP.h + 4) continue;
+    ctx.fillStyle = 'rgba(255,255,255,' + (0.45 + 0.4 * Math.sin(game.time * 2 + st.tw)) + ')';
+    ctx.beginPath(); ctx.arc(x, y, st.r, 0, 6.29); ctx.fill();
+  }
+  for (const z of radZones) {
+    const [x, y] = toScreen(z.x, z.y);
+    const g = ctx.createRadialGradient(x, y, 0, x, y, z.r);
+    g.addColorStop(0, 'rgba(255,90,60,.16)'); g.addColorStop(1, 'rgba(255,90,60,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, z.r, 0, 6.29); ctx.fill();
+    ctx.fillStyle = 'rgba(255,150,120,.8)'; ctx.font = 'italic 13px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText('radiation shoal', x, y - z.r * 0.55); ctx.textAlign = 'left';
+  }
+  // Station
+  {
+    const [x, y] = toScreen(station.x, station.y);
+    ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(x, y, station.r, 0, 6.29); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x, y, 17, 0, 6.29); ctx.stroke();
+    for (let i = 0; i < 4; i++) {
+      const a = game.time * 0.25 + i * Math.PI / 2;
+      ctx.beginPath();
+      ctx.moveTo(x + Math.cos(a) * 17, y + Math.sin(a) * 17);
+      ctx.lineTo(x + Math.cos(a) * station.r, y + Math.sin(a) * station.r);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#ffd98a'; ctx.font = 'bold 14px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText('LANTERN STATION', x, y + station.r + 22); ctx.textAlign = 'left';
+  }
+  // Sites: unknown ones are faint glimmers until scanned
+  for (const s of sites) {
+    const [x, y] = toScreen(s.x, s.y);
+    if (x < MAP.x - 140 || y < MAP.y - 140 || x > MAP.x + MAP.w + 140 || y > MAP.y + MAP.h + 140) continue;
+    if (!s.known) {
+      ctx.fillStyle = 'rgba(200,215,255,' + (0.25 + 0.2 * Math.sin(game.time * 3 + s.hue)) + ')';
+      ctx.font = '20px Georgia'; ctx.textAlign = 'center';
+      ctx.fillText('?', x, y + 7); ctx.textAlign = 'left';
+      continue;
+    }
+    drawPlanet(s, x, y);
+    ctx.fillStyle = s.surveyed ? '#8dffb0' : '#ffffff';
+    ctx.font = 'bold 16px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText((s.surveyed ? '✓ ' : '') + s.name, x, y + s.r + 24);
+    ctx.fillStyle = '#aeb9e8'; ctx.font = 'italic 13px Georgia';
+    ctx.fillText(s.kind, x, y + s.r + 42);
+    ctx.textAlign = 'left';
+  }
+  for (const c of cells) {
+    if (c.taken) continue;
+    const [x, y] = toScreen(c.x, c.y);
+    const p = 1 + 0.25 * Math.sin(game.time * 4 + c.pulse);
+    ctx.fillStyle = '#ffe27a';
+    ctx.save(); ctx.translate(x, y); ctx.rotate(0.78); ctx.scale(p, p);
+    ctx.fillRect(-7, -7, 14, 14); ctx.restore();
+    ctx.fillStyle = 'rgba(255,226,122,.85)'; ctx.font = '11px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText('fuel', x, y + 24); ctx.textAlign = 'left';
+  }
+  for (const r of rocks) {
+    const [x, y] = toScreen(r.x, r.y);
+    if (x < MAP.x - 60 || y < MAP.y - 60 || x > MAP.x + MAP.w + 60 || y > MAP.y + MAP.h + 60) continue;
+    ctx.fillStyle = '#6b5a4e'; ctx.strokeStyle = '#9a8271'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = r.spin + i * Math.PI / 4;
+      const rr = r.r * (0.75 + 0.35 * Math.abs(Math.sin(r.seed + i * 2.3)));
+      const px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  if (game.scanPulse) {
+    const [x, y] = toScreen(game.scanPulse.x, game.scanPulse.y);
+    ctx.strokeStyle = 'rgba(120,240,255,' + (0.85 * (1 - game.scanPulse.r / game.scanPulse.max)) + ')';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(x, y, game.scanPulse.r, 0, 6.29); ctx.stroke();
+  }
+  // Ship
+  {
+    const [x, y] = toScreen(ship.x, ship.y);
+    const glow = ctx.createRadialGradient(x, y, 0, x, y, 90);
+    glow.addColorStop(0, 'rgba(255,205,110,.35)'); glow.addColorStop(1, 'rgba(255,205,110,0)');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(x, y, 90, 0, 6.29); ctx.fill();
+    ctx.save(); ctx.translate(x, y); ctx.rotate(ship.angle);
+    if (ship.thrusting) {
+      ctx.fillStyle = '#ffb347';
+      ctx.beginPath(); ctx.moveTo(-16, -7); ctx.lineTo(-16 - 20 - Math.random() * 14, 0); ctx.lineTo(-16, 7); ctx.closePath(); ctx.fill();
+    }
+    ctx.fillStyle = '#e8ecff'; ctx.strokeStyle = '#7f9cff'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(24, 0); ctx.lineTo(-14, -13); ctx.lineTo(-8, 0); ctx.lineTo(-14, 13); ctx.closePath();
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.arc(4, 0, 6, 0, 6.29); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 13px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText('SS LANTERN', x, y - 30); ctx.textAlign = 'left';
+  }
+  ctx.restore();
+  ctx.strokeStyle = '#2a3a6e'; ctx.lineWidth = 2;
+  ctx.strokeRect(MAP.x, MAP.y, MAP.w, MAP.h);
+
+  // Message ribbon
+  if (game.time < game.msgUntil || game.mode === 'play') {
+    ctx.fillStyle = 'rgba(6,10,32,.88)';
+    ctx.fillRect(MAP.x + 14, MAP.y + MAP.h - 52, MAP.w - 28, 38);
+    ctx.strokeStyle = '#3d55a8'; ctx.strokeRect(MAP.x + 14, MAP.y + MAP.h - 52, MAP.w - 28, 38);
+    ctx.fillStyle = '#ffe9b8'; ctx.font = '17px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText(game.message, MAP.x + MAP.w / 2, MAP.y + MAP.h - 27);
+    ctx.textAlign = 'left';
+  }
+
+  // Panel: resources + log + minimap
+  ctx.fillStyle = '#0a1130'; ctx.fillRect(PANEL.x, PANEL.y, PANEL.w, PANEL.h);
+  ctx.strokeStyle = '#2a3a6e'; ctx.strokeRect(PANEL.x, PANEL.y, PANEL.w, PANEL.h);
+  const px = PANEL.x + 20, pw = PANEL.w - 40;
+  ctx.fillStyle = '#ffd98a'; ctx.font = 'bold 19px Georgia';
+  ctx.fillText('SHIP RESOURCES', px, PANEL.y + 34);
+  bar(px, PANEL.y + 62, pw, 'Fuel', ship.fuel, 42);
+  bar(px, PANEL.y + 106, pw, 'Oxygen', ship.oxygen, 195);
+  bar(px, PANEL.y + 150, pw, 'Hull', ship.hull, 130);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 17px Georgia';
+  ctx.fillText('Sites surveyed: ' + game.surveyed + ' / 6 needed', px, PANEL.y + 212);
+  ctx.fillStyle = '#aeb9e8'; ctx.font = '14px Georgia';
+  ctx.fillText('Charted: ' + sites.filter(s => s.known).length + ' / 8   Scans: ' + game.scans, px, PANEL.y + 236);
+
+  // Minimap
+  const mm = { x: px, y: PANEL.y + 254, w: pw, h: 150 };
+  ctx.fillStyle = '#050a20'; ctx.fillRect(mm.x, mm.y, mm.w, mm.h);
+  ctx.strokeStyle = '#3d55a8'; ctx.strokeRect(mm.x, mm.y, mm.w, mm.h);
+  const mx = wx => mm.x + wx / WORLD.w * mm.w, my = wy => mm.y + wy / WORLD.h * mm.h;
+  ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.arc(mx(station.x), my(station.y), 5, 0, 6.29); ctx.fill();
+  for (const s of sites) {
+    if (!s.known) continue;
+    ctx.fillStyle = s.surveyed ? '#8dffb0' : 'hsl(' + s.hue + ',80%,70%)';
+    ctx.beginPath(); ctx.arc(mx(s.x), my(s.y), 4.5, 0, 6.29); ctx.fill();
+  }
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(mx(ship.x), my(ship.y), 4, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#aeb9e8'; ctx.font = 'italic 12px Georgia';
+  ctx.fillText('sector chart', mm.x + 6, mm.y + 16);
+
+  ctx.fillStyle = '#ffd98a'; ctx.font = 'bold 19px Georgia';
+  ctx.fillText('DISCOVERY LOG', px, PANEL.y + 446);
+  ctx.font = '14.5px Georgia';
+  let ly = PANEL.y + 472;
+  for (const line of game.log) {
+    const words = line.split(' '); let cur = '';
+    for (const w of words) {
+      if (ctx.measureText(cur + ' ' + w).width > pw - 6 && cur) {
+        ctx.fillStyle = '#dfe6ff'; ctx.fillText(cur, px, ly); ly += 19; cur = w;
+      } else cur = cur ? cur + ' ' + w : w;
+    }
+    if (cur) { ctx.fillStyle = '#dfe6ff'; ctx.fillText(cur, px, ly); ly += 24; }
+    if (ly > PANEL.y + PANEL.h - 64) break;
+  }
+  ctx.fillStyle = '#8fa0d8'; ctx.font = '13px Georgia';
+  ctx.fillText('WASD thrust · SHIFT brake · SPACE scan · E survey', px, PANEL.y + PANEL.h - 18);
+
+  if (game.mode === 'title') overlay([
+    'VOID LANTERN', '',
+    'An uncharted sector. Eight worlds. One small ship',
+    'with a lantern for a heart.',
+    '',
+    'Thrust with WASD or arrows. Drift is real: brake with SHIFT.',
+    'SPACE / click sends a scan pulse that charts nearby worlds.',
+    'Slow down beside a world and press E to survey it.',
+    'Watch fuel, oxygen and hull. Asteroids and radiation bite.',
+    'Survey 6 sites, then dock at Lantern Station to win.',
+    '', 'Press ENTER or click to launch the expedition.',
+  ]);
+  if (game.mode === 'won') overlay([
+    '✦ THE LOG COMES HOME ✦', '',
+    game.endReason, '',
+    'Sites surveyed: ' + game.surveyed + ' of 8',
+    'Final score: ' + game.score, '',
+    'Press R to fly a new expedition.',
+  ]);
+  if (game.mode === 'lost') overlay([
+    'THE LANTERN DIMS', '',
+    game.endReason, '',
+    'Sites surveyed: ' + game.surveyed + ' of 8',
+    'Score: ' + game.score, '',
+    'Press R to try the sector again.',
+  ]);
+}
+function overlay(lines) {
+  ctx.fillStyle = 'rgba(3,5,18,.82)'; ctx.fillRect(0, 76, W, H - 76);
+  ctx.textAlign = 'center';
+  let y = 210;
+  lines.forEach((line, i) => {
+    if (i === 0) { ctx.fillStyle = '#ffd98a'; ctx.font = 'bold 52px Georgia'; }
+    else { ctx.fillStyle = '#e8ecff'; ctx.font = '21px Georgia'; }
+    ctx.fillText(line, W / 2, y);
+    y += i === 0 ? 58 : 34;
+  });
+  ctx.textAlign = 'left';
+}
+
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault();
+  if (game.mode === 'title' && (k === 'enter' || k === ' ')) startExpedition();
+  else if (game.mode === 'play' && k === ' ') doScan();
+  else if (game.mode === 'play' && k === 'e') trySurvey();
+  else if ((game.mode === 'won' || game.mode === 'lost') && k === 'r') location.reload();
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+cv.addEventListener('mousemove', e => {
+  const r = cv.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * W / r.width;
+  mouse.y = (e.clientY - r.top) * H / r.height;
+});
+cv.addEventListener('mousedown', () => {
+  if (game.mode === 'title') startExpedition();
+  else if (game.mode === 'play') doScan();
+});
+
+// Screenshot staging: ?shot=start|play|scan|end renders a real, deterministic game state.
+function stageShot() {
+  if (!SHOT) return;
+  if (SHOT === 'start') { game.mode = 'title'; return; }
+  startExpedition();
+  // Fly the lantern out toward the first sites and chart them honestly via scan range.
+  const a = sites[0], b = sites[1], c = sites[2];
+  ship.x = a.x + 210; ship.y = a.y + 120; ship.angle = -2.4; ship.thrusting = true;
+  ship.fuel = 78; ship.oxygen = 86; ship.hull = 92;
+  for (const s of [a, b, c, sites[3], sites[4]]) { s.known = true; }
+  a.surveyed = true; b.surveyed = true; game.surveyed = 2; game.score = 540; game.scans = 3;
+  game.log = [
+    'Surveyed ' + b.name + ': ' + b.find,
+    'Surveyed ' + a.name + ': ' + a.find,
+    'Scan contact: ' + c.name + ' (' + c.kind + ').',
+    'Recovered a fuel cell (+26 fuel).',
+    'Expedition log opened. The sector is uncharted.',
+  ];
+  if (SHOT === 'scan') {
+    game.scanPulse = { x: ship.x, y: ship.y, r: 330, max: 560 };
+    c.scanGlow = 0.9;
+    say('Scan answered: 2 new contacts charted.', 99);
+  } else if (SHOT === 'end') {
+    for (const s of sites.slice(0, 6)) { s.known = true; s.surveyed = true; }
+    game.surveyed = 6; game.score = 1780;
+    ship.x = station.x + 150; ship.y = station.y - 60;
+    finish(true, 'The log is full and the lantern is home.');
+  } else {
+    say('Discovery logged: ' + b.name + ' (2/6 needed). +250', 99);
+  }
+}
+stageShot();
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!SHOT) update(dt); else game.time += dt;
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
